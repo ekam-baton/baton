@@ -138,6 +138,10 @@ class MemoryViewModelTest {
             memories.removeAll { it.createdAt < cutoffTime }
             emit()
         }
+        override suspend fun deleteMemoriesForAgent(agentId: String) {
+            memories.removeAll { it.agentId == agentId }
+            emit()
+        }
     }
 
     private class FakeAuditDao : AuditDao {
@@ -154,6 +158,8 @@ class MemoryViewModelTest {
         override suspend fun upsertAgent(agent: AgentEntity) {}
         override suspend fun deleteAgent(id: String) {}
         override suspend fun updateLastUsed(id: String, timestamp: Long) {}
+        override suspend fun updateBlockedStatus(id: String, isBlocked: Boolean) {}
+        override fun isAgentBlocked(id: String): Flow<Boolean?> = flowOf(false)
     }
 
     private lateinit var memoryDao: FakeMemoryDao

@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.ekam.baton.core.data.model.Agent
 import com.ekam.baton.core.data.model.Conversation
 import com.ekam.baton.core.data.model.Message
+import com.ekam.baton.core.data.model.toDomainModel
 import com.ekam.baton.core.data.repository.ChatRepository
 import com.ekam.baton.core.data.repository.MemoryRepository
 import com.ekam.baton.core.network.mcp.AttachmentDto
@@ -35,13 +36,19 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.first
 
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 
 import com.ekam.baton.core.data.db.dao.SwarmDao
 import com.ekam.baton.core.data.db.entity.SwarmEntity
 import com.ekam.baton.core.network.service.SwarmForegroundService
 import org.json.JSONArray
+
+import com.ekam.baton.core.data.ugc.ReportReason
+import com.ekam.baton.core.data.ugc.ContentReport
+import com.ekam.baton.core.data.ugc.UgcManager
+import kotlinx.coroutines.flow.firstOrNull
 
 private const val TAG = "ChatViewModel"
 private val jsonParser = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
@@ -54,13 +61,36 @@ class ChatViewModel(
     private val httpClient: okhttp3.OkHttpClient,
     private val context: Context,
     private val swarmDao: SwarmDao,
-    savedStateHandle: SavedStateHandle
+    savedStateHandle: SavedStateHandle,
+    private val appStateTracker: com.ekam.baton.core.data.notification.BatonAppStateTracker? = null,
+    private val ugcManager: UgcManager? = null,
+    private val connectivityMonitor: com.ekam.baton.core.network.connectivity.NetworkConnectivityMonitor? = null
 ) : ViewModel() {
+
+    init {
+        val cid: String? = savedStateHandle["conversationId"]
+        cid?.let { appStateTracker?.setActiveConversationId(it) }
+
+        connectivityMonitor?.let { monitor ->
+            viewModelScope.launch {
+                var wasOffline = false
+                monitor.isConnected.collect { online ->
+                    if (!online) {
+                        wasOffline = true
+                    } else if (wasOffline) {
+                        wasOffline = false
+                        flushFailedMessagesOnReconnect()
+                    }
+                }
+            }
+        }
+    }
 
     companion object {
         const val MIME_TYPE_OCTET_STREAM = "application/octet-stream"
         const val DEFAULT_NEW_CHAT_TITLE = "New Chat"
         const val EPISODIC_MEMORY_INTERVAL = 10
+        const val MAX_ATTACHMENT_SIZE_BYTES = 25 * 1024 * 1024L // 25 MB limit
     }
 
     val keyboardShortcuts: StateFlow<List<com.ekam.baton.core.data.preferences.KeyboardShortcut>> = appPreferences.keyboardShortcuts
@@ -136,6 +166,9 @@ class ChatViewModel(
     private val _currentAgent = MutableStateFlow<Agent?>(null)
     val currentAgent: StateFlow<Agent?> = _currentAgent.asStateFlow()
 
+    private val _isAgentBlocked = MutableStateFlow(false)
+    val isAgentBlocked: StateFlow<Boolean> = _isAgentBlocked.asStateFlow()
+
     private val _availableTools = MutableStateFlow<List<com.ekam.baton.core.network.mcp.McpTool>>(emptyList())
     val availableTools: StateFlow<List<com.ekam.baton.core.network.mcp.McpTool>> = _availableTools.asStateFlow()
 
@@ -153,6 +186,52 @@ class ChatViewModel(
 
     fun clearError() {
         _uiError.value = null
+    }
+
+    fun toggleBlockCurrentAgent() {
+        val agentId = _currentAgentId.value ?: return
+        viewModelScope.launch {
+            val newBlockedState = !_isAgentBlocked.value
+            ugcManager?.setAgentBlocked(agentId, newBlockedState)
+            _isAgentBlocked.value = newBlockedState
+            val updated = chatRepository.getAgentById(agentId)
+            _currentAgent.value = updated
+        }
+    }
+
+    fun reportMessage(messageId: String, reason: ReportReason, details: String = "", onComplete: () -> Unit = {}) {
+        viewModelScope.launch {
+            val report = ContentReport(
+                id = UUID.randomUUID().toString(),
+                conversationId = conversationId ?: "",
+                messageId = messageId,
+                agentId = _currentAgentId.value ?: "unknown",
+                reason = reason,
+                details = details
+            )
+            ugcManager?.reportContent(report)
+            withContext(Dispatchers.Main) {
+                onComplete()
+            }
+        }
+    }
+
+    fun reportCurrentAgent(reason: ReportReason, details: String = "", onComplete: () -> Unit = {}) {
+        val agentId = _currentAgentId.value ?: return
+        viewModelScope.launch {
+            val report = ContentReport(
+                id = UUID.randomUUID().toString(),
+                conversationId = conversationId ?: "",
+                messageId = null,
+                agentId = agentId,
+                reason = reason,
+                details = details
+            )
+            ugcManager?.reportContent(report)
+            withContext(Dispatchers.Main) {
+                onComplete()
+            }
+        }
     }
 
     fun updateAgentEndpoint(newUrl: String) {
@@ -185,7 +264,9 @@ class ChatViewModel(
             viewModelScope.launch {
                 val conv = chatRepository.getConversationById(id) ?: return@launch
                 _currentAgentId.value = conv.agentId
-                _currentAgent.value = chatRepository.getAgentById(conv.agentId)
+                val agent = chatRepository.getAgentById(conv.agentId)
+                _currentAgent.value = agent
+                _isAgentBlocked.value = agent?.isBlocked ?: false
 
                 // Observe memory count on the same coroutine, after agent is resolved
                 memoryRepository.getMemoriesForAgent(conv.agentId).collect { memories ->
@@ -209,7 +290,8 @@ class ChatViewModel(
             viewModelScope.launch {
                 val conv = chatRepository.getConversationById(id) ?: return@launch
                 try {
-                    _availableTools.value = chatRepository.getAvailableTools(conv.agentId)
+                    val authHeader = fetchJwtToken()
+                    _availableTools.value = chatRepository.getAvailableTools(conv.agentId, authHeader)
                 } catch (e: Exception) {
                     _uiError.value = "Failed to load agent tools: ${e.message}"
                 }
@@ -219,11 +301,26 @@ class ChatViewModel(
 
     fun sendMessage(content: String, attachments: List<Uri> = emptyList()) {
         val cid = conversationId ?: return
+        if (content.isBlank() && attachments.isEmpty()) return
+        // Prevent sending to blocked agent
+        if (_isAgentBlocked.value) {
+            _uiError.value = "Cannot send message: This agent is blocked."
+            return
+        }
+        // UGC Safety filter
+        ugcManager?.let { mgr ->
+            val safetyCheck = mgr.checkContentSafety(content)
+            if (!safetyCheck.isSafe) {
+                val reason = safetyCheck.explanation ?: safetyCheck.flaggedCategory ?: "Content violates safety standards"
+                _uiError.value = "Message blocked: $reason"
+                return
+            }
+        }
         // Prevent double-submission while a response is already streaming
         if (_isStreaming.value) return
+        _isStreaming.value = true
+        _agentActivityStatus.value = if (attachments.isNotEmpty()) "Preparing media attachments..." else "Injecting working memory..."
         viewModelScope.launch {
-            _isStreaming.value = true
-            _agentActivityStatus.value = if (attachments.isNotEmpty()) "Preparing media attachments..." else "Injecting working memory..."
 
             // Process attachments on IO dispatcher
             val attachmentDtos = withContext(Dispatchers.IO) {
@@ -240,6 +337,12 @@ class ChatViewModel(
                                 size = if (sizeIndex != -1 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else null
                             }
                         }
+                        if (size != null && size > MAX_ATTACHMENT_SIZE_BYTES) {
+                            withContext(Dispatchers.Main) {
+                                _uiError.value = "File '${name ?: "attachment"}' exceeds the 25 MB limit."
+                            }
+                            return@mapNotNull null
+                        }
                         AttachmentDto(
                             mimeType = mimeType,
                             dataBase64 = null,
@@ -252,6 +355,12 @@ class ChatViewModel(
                         null
                     }
                 }
+            }
+
+            if (attachmentDtos.isEmpty() && content.isBlank()) {
+                _isStreaming.value = false
+                _agentActivityStatus.value = null
+                return@launch
             }
 
             _agentActivityStatus.value = "Authenticating..."
@@ -283,9 +392,10 @@ class ChatViewModel(
     }
 
     private suspend fun fetchJwtToken(): String? {
-        val backendUrlStr = appPreferences.backendUrl.first()
-        val jwtSecretStr = appPreferences.jwtSecret.first()
-        if (jwtSecretStr.isBlank()) return null
+        val backendUrlStr = appPreferences.backendUrl.first().trim()
+        val jwtSecretStr = appPreferences.jwtSecret.first().trim()
+        if (jwtSecretStr.isBlank() || backendUrlStr.isBlank()) return null
+        if (!backendUrlStr.startsWith("http://") && !backendUrlStr.startsWith("https://")) return null
 
         return withContext(Dispatchers.IO) {
             try {
@@ -320,13 +430,15 @@ class ChatViewModel(
                     .post(body)
                     .build()
 
-                val response = httpClient.newCall(request).execute()
-                if (response.isSuccessful) {
-                    val responseBody = response.body?.string() ?: ""
-                    val json = JSONObject(responseBody)
-                    "Bearer ${json.getString("token")}"
-                } else {
-                    null
+                httpClient.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val responseBody = response.body?.string() ?: ""
+                        val json = JSONObject(responseBody)
+                        val token = json.optString("token")
+                        if (token.isNotBlank()) "Bearer $token" else null
+                    } else {
+                        null
+                    }
                 }
             } catch (e: Exception) {
                 // LOW-1: Use structured logging — never e.printStackTrace() in production
@@ -424,13 +536,27 @@ class ChatViewModel(
                     newId
                 }
                 
-                // Decode attachments from string to Dto
-                val attachments = message.attachments?.let {
-                    jsonParser.decodeFromString<List<AttachmentDto>>(it)
+                // Decode attachments safely
+                val attachments = message.attachments?.takeIf { it.isNotBlank() }?.let { raw ->
+                    try {
+                        jsonParser.decodeFromString<List<AttachmentDto>>(raw)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to parse attachments during forward", e)
+                        emptyList()
+                    }
                 } ?: emptyList()
 
+                val authHeader = fetchJwtToken()
+                val extractFacts = appPreferences.autoExtractFacts.first()
+
                 // Send the message
-                chatRepository.sendMessageWithResponse(cid, message.content, attachments).collect {}
+                chatRepository.sendMessageWithResponse(
+                    conversationId = cid,
+                    content = message.content,
+                    attachments = attachments,
+                    authHeader = authHeader,
+                    extractFacts = extractFacts
+                ).collect {}
                 
                 withContext(Dispatchers.Main) {
                     onComplete()
@@ -443,11 +569,13 @@ class ChatViewModel(
 
     fun executeTool(toolName: String, arguments: kotlinx.serialization.json.JsonObject) {
         val cid = conversationId ?: return
+        if (_isStreaming.value) return
+        _isStreaming.value = true
+        _agentActivityStatus.value = "Executing tool $toolName..."
         viewModelScope.launch {
-            _isStreaming.value = true
-            _agentActivityStatus.value = "Executing tool $toolName..."
             try {
-                chatRepository.executeToolManual(cid, toolName, arguments).collect {}
+                val authHeader = fetchJwtToken()
+                chatRepository.executeToolManual(cid, toolName, arguments, authHeader).collect {}
             } catch (e: Exception) {
                 _uiError.value = "Tool execution failed: ${e.message}"
             } finally {
@@ -460,16 +588,23 @@ class ChatViewModel(
     fun retryMessage(message: Message) {
         val cid = conversationId ?: return
         if (_isStreaming.value) return
+        _isStreaming.value = true
+        _agentActivityStatus.value = "Retrying..."
         viewModelScope.launch {
             try {
-                chatRepository.deleteMessage(message.id)
-                val history = chatRepository.getLastNMessages(cid, 2)
-                val lastUserMsg = history.find { it.role == "user" }
-                if (lastUserMsg != null) {
-                    _isStreaming.value = true
-                    _agentActivityStatus.value = "Retrying..."
+                val targetUserMsg: com.ekam.baton.core.data.db.entity.MessageEntity? = if (message.role == "user") {
+                    chatRepository.getMessageById(message.id)
+                } else {
+                    chatRepository.deleteMessage(message.id)
+                    val history = chatRepository.getLastNMessages(cid, 5)
+                    history.findLast { it.role == "user" }
+                }
+
+                if (targetUserMsg != null) {
                     val authHeader = fetchJwtToken()
-                    chatRepository.retryMessageWithResponse(cid, lastUserMsg, authHeader).collect {}
+                    chatRepository.retryMessageWithResponse(cid, targetUserMsg, authHeader).collect {}
+                } else {
+                    _uiError.value = "No original message found to retry."
                 }
             } catch (e: Exception) {
                 _uiError.value = "Failed to retry: ${e.message}"
@@ -480,13 +615,40 @@ class ChatViewModel(
         }
     }
 
+    private val isFlushingFailedMessages = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun flushFailedMessagesOnReconnect() {
+        val cid = conversationId ?: return
+        if (_isStreaming.value) return
+        if (!isFlushingFailedMessages.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                if (_isStreaming.value) return@launch
+                val failed = chatRepository.getFailedMessages(cid)
+                if (failed.isNotEmpty()) {
+                    val lastFailed = failed.last()
+                    retryMessage(lastFailed.toDomainModel())
+                }
+            } catch (_: Exception) {
+            } finally {
+                isFlushingFailedMessages.set(false)
+            }
+        }
+    }
+
+    private val cleanupJob = SupervisorJob()
+    private val cleanupScope = CoroutineScope(cleanupJob + Dispatchers.IO)
+
     override fun onCleared() {
         super.onCleared()
-        GlobalScope.launch {
+        appStateTracker?.setActiveConversationId(null)
+        cleanupScope.launch {
             try {
                 chatRepository.clearStreamingStates()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to clear streaming states on exit", e)
+            } finally {
+                cleanupJob.cancel()
             }
         }
     }

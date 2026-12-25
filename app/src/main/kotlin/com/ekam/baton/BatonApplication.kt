@@ -10,9 +10,14 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.ekam.baton.core.data.di.dataModule
 import com.ekam.baton.core.network.di.networkModule
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import org.koin.android.ext.koin.androidContext
 import org.koin.android.ext.koin.androidLogger
 import org.koin.core.context.startKoin
+import org.koin.core.logger.Level
 import java.util.concurrent.TimeUnit
 
 class BatonApplication : Application(), Configuration.Provider {
@@ -25,19 +30,49 @@ class BatonApplication : Application(), Configuration.Provider {
     override fun onCreate() {
         super.onCreate()
 
+        // 1. Initialize Dependency Injection with minimal reflection overhead in release
         startKoin {
-            androidLogger()
+            androidLogger(if (BuildConfig.DEBUG) Level.INFO else Level.ERROR)
             androidContext(this@BatonApplication)
             modules(com.ekam.baton.di.appModule, networkModule, dataModule)
         }
 
-        createNotificationChannel()
-        createComplianceNotificationChannel()
-        scheduleTunnelMonitor()
-        scheduleComplianceReminder()
-
+        // 2. Register lifecycle observers immediately
         androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(appLockObserver)
         registerActivityLifecycleCallbacks(appLockObserver)
+
+        // 3. Offload I/O, WorkManager database scheduling, SQLCipher pre-warming, and FCM registration to background
+        CoroutineScope(Dispatchers.IO).launch {
+            createNotificationChannel()
+            createComplianceNotificationChannel()
+            scheduleTunnelMonitor()
+            scheduleComplianceReminder()
+
+            // Pre-warm SQLCipher database connection pool in background
+            try {
+                val prewarmer = org.koin.java.KoinJavaComponent.getKoin().getOrNull<com.ekam.baton.core.data.db.DatabasePrewarmer>()
+                prewarmer?.prewarm()
+            } catch (_: Exception) {
+                // Non-fatal if DB not yet initialized; standard queries will initialize
+            }
+
+            // Register FCM Push Gateway token on startup (Pillar 1 — V2)
+            try {
+                val fcmTokenManager = org.koin.java.KoinJavaComponent.getKoin().getOrNull<com.ekam.baton.push.FcmTokenManager>()
+                val appPrefs = org.koin.java.KoinJavaComponent.getKoin().getOrNull<com.ekam.baton.core.data.preferences.AppPreferences>()
+                if (fcmTokenManager != null && appPrefs != null) {
+                    val routerUrl = appPrefs.backendUrl.first()
+                    val clientId = appPrefs.clientId.first().ifBlank {
+                        com.ekam.baton.core.network.security.IdentityKeyManager.getPublicKeyHex()
+                    }
+                    val jwtSecret = appPrefs.jwtSecret.first()
+                    val authHeader = if (jwtSecret.isNotBlank()) "Bearer $jwtSecret" else null
+                    fcmTokenManager.registerOnStartup(routerUrl, clientId, authHeader)
+                }
+            } catch (_: Exception) {
+                // Non-fatal if Firebase or network is unavailable on startup
+            }
+        }
     }
 
     private fun createNotificationChannel() {

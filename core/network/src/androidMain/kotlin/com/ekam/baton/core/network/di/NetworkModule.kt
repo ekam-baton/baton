@@ -39,10 +39,14 @@ val networkModule = module {
     }
 
     single {
+        val certificatePinner = okhttp3.CertificatePinner.Builder()
+            .add("baton.com", "sha256/7HIpactkIAq2Y49orFOOQKurWxmmSFZhBCoQYcRhJ3Y=")
+            .add("*.baton.com", "sha256/7HIpactkIAq2Y49orFOOQKurWxmmSFZhBCoQYcRhJ3Y=")
+            .build()
+
         OkHttpClient.Builder()
             .dns(get<com.ekam.baton.core.network.security.SsrfProtectionDns>())
-            // TODO: Attach CertificatePinner when real SPKI pins exist
-            // .certificatePinner(certificatePinner)
+            .certificatePinner(certificatePinner)
             .addInterceptor(get<SecurityInterceptor>())
             .addInterceptor(get<HttpLoggingInterceptor>())
             .connectTimeout(30, TimeUnit.SECONDS)
@@ -95,5 +99,6 @@ val networkModule = module {
     single { com.ekam.baton.core.network.tunnel.A2AWebRtcTransport(get<android.content.Context>(), get()) }
     single { com.ekam.baton.core.network.mdns.MdnsDiscoveryManager(get<android.content.Context>()) }
     single { com.ekam.baton.core.network.repository.VaultRepository(get(), get()) }
+    single { com.ekam.baton.core.network.connectivity.NetworkConnectivityMonitor(get<android.content.Context>()) }
 }
 

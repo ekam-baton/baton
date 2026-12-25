@@ -1,19 +1,27 @@
 package com.ekam.baton.core.network.webrtc
 
 import android.content.Context
-import org.webrtc.*
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
+import android.util.Log
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import org.json.JSONObject
-import android.util.Log
+import org.webrtc.*
 
 class WebRtcManager(private val context: Context) {
     private var peerConnectionFactory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
     private var localAudioTrack: AudioTrack? = null
+    private var audioSource: AudioSource? = null
     private var eglBase: EglBase? = null
     
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var audioFocusRequest: AudioFocusRequest? = null
+
     // Signaling flow to emit messages that should be sent to the peer
     private val _signalingFlow = MutableSharedFlow<String>()
     val signalingFlow = _signalingFlow.asSharedFlow()
@@ -28,9 +36,15 @@ class WebRtcManager(private val context: Context) {
     val audioAmplitude: kotlinx.coroutines.flow.StateFlow<Float> = _audioAmplitude
 
     private var amplitudeJob: Job? = null
-    private val scope = CoroutineScope(Dispatchers.IO + Job())
+    private var scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     fun initialize() {
+        if (peerConnectionFactory != null) {
+            return
+        }
+        if (!scope.isActive) {
+            scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        }
         eglBase = EglBase.create()
         
         PeerConnectionFactory.initialize(
@@ -51,7 +65,65 @@ class WebRtcManager(private val context: Context) {
             .createPeerConnectionFactory()
     }
 
+    private fun requestAudioFocus() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val playbackAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(playbackAttributes)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener { focusChange ->
+                        if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+                            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                            setMicrophoneMute(true)
+                        }
+                    }
+                    .build()
+                audioFocusRequest = focusRequest
+                audioManager?.requestAudioFocus(focusRequest)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager?.requestAudioFocus(
+                    { focusChange ->
+                        if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+                            focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                            setMicrophoneMute(true)
+                        }
+                    },
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
+        } catch (e: Exception) {
+            Log.w("WebRtcManager", "Failed to request audio focus: ${e.message}")
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager?.abandonAudioFocus(null)
+            }
+        } catch (e: Exception) {
+            Log.w("WebRtcManager", "Failed to abandon audio focus: ${e.message}")
+        }
+    }
+
     fun startVoiceCall(targetDesktopId: String, turnUsername: String = "", turnCredential: String = "") {
+        if (peerConnectionFactory == null) {
+            initialize()
+        }
+        requestAudioFocus()
+        if (!scope.isActive) {
+            scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        }
         _isCallActive.value = true
         startAmplitudeLoop()
         val iceServers = buildList {
@@ -105,8 +177,11 @@ class WebRtcManager(private val context: Context) {
         })
 
         // Create local audio track
-        val audioSource = peerConnectionFactory?.createAudioSource(MediaConstraints())
-        localAudioTrack = peerConnectionFactory?.createAudioTrack("ARDAMSa0", audioSource)
+        audioSource?.dispose()
+        val source = peerConnectionFactory?.createAudioSource(MediaConstraints())
+        audioSource = source
+        localAudioTrack?.dispose()
+        localAudioTrack = peerConnectionFactory?.createAudioTrack("ARDAMSa0", source)
         peerConnection?.addTrack(localAudioTrack, listOf("ARDAMS"))
 
         peerConnection?.createOffer(object : SdpObserver {
@@ -130,41 +205,48 @@ class WebRtcManager(private val context: Context) {
     }
 
     fun handleSignalingMessage(messageJson: String) {
-        val json = JSONObject(messageJson)
-        when (json.optString("type")) {
-            "offer" -> {
-                val sdpObj = json.getJSONObject("sdp")
-                val sdp = SessionDescription(SessionDescription.Type.OFFER, sdpObj.getString("sdp"))
-                peerConnection?.setRemoteDescription(SimpleSdpObserver(), sdp)
-                peerConnection?.createAnswer(object : SdpObserver {
-                    override fun onCreateSuccess(answer: SessionDescription?) {
-                        peerConnection?.setLocalDescription(SimpleSdpObserver(), answer)
-                        answer?.let {
-                            val answerJson = JSONObject().apply {
-                                put("type", "answer")
-                                put("sdp", JSONObject().apply {
+        if (!scope.isActive) {
+            scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        }
+        try {
+            val json = JSONObject(messageJson)
+            when (json.optString("type")) {
+                "offer" -> {
+                    val sdpObj = json.optJSONObject("sdp") ?: return
+                    val sdp = SessionDescription(SessionDescription.Type.OFFER, sdpObj.optString("sdp"))
+                    peerConnection?.setRemoteDescription(SimpleSdpObserver(), sdp)
+                    peerConnection?.createAnswer(object : SdpObserver {
+                        override fun onCreateSuccess(answer: SessionDescription?) {
+                            peerConnection?.setLocalDescription(SimpleSdpObserver(), answer)
+                            answer?.let {
+                                val answerJson = JSONObject().apply {
                                     put("type", "answer")
-                                    put("sdp", it.description)
-                                })
+                                    put("sdp", JSONObject().apply {
+                                        put("type", "answer")
+                                        put("sdp", it.description)
+                                    })
+                                }
+                                scope.launch { _signalingFlow.emit(answerJson.toString()) }
                             }
-                            scope.launch { _signalingFlow.emit(answerJson.toString()) }
                         }
-                    }
-                    override fun onSetSuccess() {}
-                    override fun onCreateFailure(error: String?) {}
-                    override fun onSetFailure(error: String?) {}
-                }, MediaConstraints())
+                        override fun onSetSuccess() {}
+                        override fun onCreateFailure(error: String?) { Log.e("WebRtcManager", "Create answer failed: $error") }
+                        override fun onSetFailure(error: String?) { Log.e("WebRtcManager", "Set local desc failed: $error") }
+                    }, MediaConstraints())
+                }
+                "answer" -> {
+                    val sdpObj = json.optJSONObject("sdp") ?: return
+                    val sdp = SessionDescription(SessionDescription.Type.ANSWER, sdpObj.optString("sdp"))
+                    peerConnection?.setRemoteDescription(SimpleSdpObserver(), sdp)
+                }
+                "ice_candidate" -> {
+                    val candObj = json.optJSONObject("candidate") ?: return
+                    val candidate = IceCandidate(candObj.optString("sdpMid"), candObj.optInt("sdpMLineIndex"), candObj.optString("candidate"))
+                    peerConnection?.addIceCandidate(candidate)
+                }
             }
-            "answer" -> {
-                val sdpObj = json.getJSONObject("sdp")
-                val sdp = SessionDescription(SessionDescription.Type.ANSWER, sdpObj.getString("sdp"))
-                peerConnection?.setRemoteDescription(SimpleSdpObserver(), sdp)
-            }
-            "ice_candidate" -> {
-                val candObj = json.getJSONObject("candidate")
-                val candidate = IceCandidate(candObj.getString("sdpMid"), candObj.getInt("sdpMLineIndex"), candObj.getString("candidate"))
-                peerConnection?.addIceCandidate(candidate)
-            }
+        } catch (e: Exception) {
+            Log.e("WebRtcManager", "Failed to parse WebRTC signaling message", e)
         }
     }
 
@@ -197,13 +279,20 @@ class WebRtcManager(private val context: Context) {
         _isCallActive.value = false
         _audioAmplitude.value = 0f
         amplitudeJob?.cancel()
+        amplitudeJob = null
+        scope.coroutineContext.cancelChildren()
+        abandonAudioFocus()
         localAudioTrack?.dispose()
+        localAudioTrack = null
+        audioSource?.dispose()
+        audioSource = null
         peerConnection?.close()
         peerConnection?.dispose()
         peerConnection = null
         peerConnectionFactory?.dispose()
         peerConnectionFactory = null
         eglBase?.release()
+        eglBase = null
     }
 }
 

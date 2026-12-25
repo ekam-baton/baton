@@ -26,6 +26,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -47,6 +49,11 @@ class FakeConversationDao : ConversationDao {
         FakeConversationPagingSource(conversations.values.toList())
     override suspend fun getConversationById(id: String): ConversationEntity? = conversations[id]
     override suspend fun getConversationByAgentId(agentId: String): ConversationEntity? = conversations.values.find { it.agentId == agentId }
+    override suspend fun getConversationsByAgentId(agentId: String): List<ConversationEntity> = conversations.values.filter { it.agentId == agentId }
+    override suspend fun deleteConversationsByAgentId(agentId: String) {
+        val toRemove = conversations.values.filter { it.agentId == agentId }.map { it.id }
+        toRemove.forEach { conversations.remove(it) }
+    }
     override suspend fun upsertConversation(conversation: ConversationEntity) { conversations[conversation.id] = conversation }
     override suspend fun deleteConversation(id: String) { conversations.remove(id) }
 }
@@ -66,7 +73,10 @@ class FakeMessageDao : MessageDao {
     override suspend fun getLastNMessages(conversationId: String, n: Int): List<MessageEntity> =
         messages.filter { it.conversationId == conversationId }.takeLast(n)
     override suspend fun deleteMessage(id: String) { messages.removeAll { it.id == id } }
+    override suspend fun deleteMessagesForConversation(conversationId: String) { messages.removeAll { it.conversationId == conversationId } }
     override suspend fun clearStreamingStates() {}
+    override suspend fun getFailedMessages(): List<MessageEntity> = messages.filter { it.isFailed }.sortedBy { it.timestamp }
+    override suspend fun getFailedMessagesForConversation(conversationId: String): List<MessageEntity> = messages.filter { it.conversationId == conversationId && it.isFailed }.sortedBy { it.timestamp }
 }
 
 class ChatFakeMemoryDao : MemoryDao {
@@ -84,6 +94,7 @@ class ChatFakeMemoryDao : MemoryDao {
     override suspend fun clearWorkingMemoriesForConversation(conversationId: String) {}
     override suspend fun clearAllMemories() {}
     override suspend fun deleteMemoriesOlderThan(cutoffTime: Long) {}
+    override suspend fun deleteMemoriesForAgent(agentId: String) {}
 }
 
 class FakeMcpTransport : McpTransport {
@@ -217,5 +228,30 @@ class ChatRepositoryTest {
         val conv = conversationDao.getConversationById(convId)
         assertEquals(2, conv?.messageCount) // User + Assistant
         assertEquals("First message here", conv?.title)
+    }
+
+    @Test
+    fun `deleteConversation deletes conversation and associated messages`() = runTest {
+        val convId = "conv-to-delete"
+        conversationDao.upsertConversation(ConversationEntity(
+            id = convId,
+            agentId = "agent-1",
+            title = "Ephemeral Chat",
+            createdAt = 1000L,
+            updatedAt = 1000L,
+            messageCount = 1
+        ))
+        messageDao.insertMessage(MessageEntity(
+            id = "msg-1",
+            conversationId = convId,
+            role = "user",
+            content = "Secret message",
+            timestamp = 1000L
+        ))
+
+        repository.deleteConversation(convId)
+
+        assertNull(conversationDao.getConversationById(convId))
+        assertTrue(messageDao.messages.none { it.conversationId == convId })
     }
 }

@@ -84,20 +84,20 @@ open class McpMessageSender constructor(
         attachments: List<AttachmentDto> = emptyList(),
         relayUrl: String? = null,
         relayToken: String? = null
-    ): Flow<String> {
+    ): Flow<String> = flow {
         val sessionResult = connectionManager.getOrCreateSession(agentId, endpointUrl, authHeader)
         if (sessionResult.isFailure) {
-            return flow { emit("Error connecting to MCP Agent: ${sessionResult.exceptionOrNull()?.message}") }
+            throw java.io.IOException("Error connecting to MCP Agent: ${sessionResult.exceptionOrNull()?.message}")
         }
 
-        val session = sessionResult.getOrNull() ?: return flow { emit("Error: Session is null") }
+        val session = sessionResult.getOrNull() ?: throw java.io.IOException("Error: Session is null")
 
         val targetToolName = listOf("chat", "send_message", "complete", "generate").firstOrNull { desired ->
             session.availableTools.any { it.name == desired }
         }
 
         if (targetToolName == null) {
-            return flow { emit("Error: Agent does not support chat/send_message tools. Available tools: ${session.availableTools.map { it.name }}") }
+            throw IllegalStateException("Agent does not support chat/send_message tools. Available tools: ${session.availableTools.map { it.name }}")
         }
 
         val transport = connectionManager.getTransportForUrl(endpointUrl)
@@ -113,7 +113,7 @@ open class McpMessageSender constructor(
                 if (uploadResult.isSuccess) {
                     uploadedAttachments.add(att.copy(fileId = uploadResult.getOrNull()))
                 } else {
-                    return flow { emit("Error uploading attachment: ${uploadResult.exceptionOrNull()?.message}") }
+                    throw java.io.IOException("Error uploading attachment: ${uploadResult.exceptionOrNull()?.message}")
                 }
             } else {
                 uploadedAttachments.add(att)
@@ -144,22 +144,29 @@ open class McpMessageSender constructor(
             }
         }
 
-        return raceEndpoints(endpointUrl, authHeader, relayUrl, relayToken, targetToolName, argumentsJson, agentId)
+        raceEndpoints(endpointUrl, authHeader, relayUrl, relayToken, targetToolName, argumentsJson, agentId)
             .map { jsonString ->
                 try {
-                    // FIX: Reuse the injected Json instance — no per-event object creation
                     val mcpResponse = jsonParser.decodeFromString<McpResponse>(jsonString)
                     if (mcpResponse.error != null) {
-                        "Error: ${mcpResponse.error.message}"
+                        throw java.io.IOException("MCP Error: ${mcpResponse.error.message}")
                     } else {
                         val contentArray = mcpResponse.result?.get("content") as? kotlinx.serialization.json.JsonArray
                         val text = contentArray?.firstOrNull() as? kotlinx.serialization.json.JsonObject
                         text?.get("text")?.jsonPrimitive?.content ?: "Success, but no text returned."
                     }
                 } catch (e: Exception) {
-                    "Parse Error: ${e.message ?: e.toString()}\nRaw: $jsonString"
+                    if (e is java.io.IOException) throw e
+                    if (jsonString.startsWith("Error:") || jsonString.startsWith("error:")) {
+                        throw java.io.IOException(jsonString)
+                    }
+                    if (!jsonString.trim().startsWith("{")) {
+                        jsonString
+                    } else {
+                        throw java.io.IOException("Parse error: ${e.message} in response: $jsonString")
+                    }
                 }
-            }
+            }.collect { emit(it) }
     }
 
     open suspend fun pairWithAgent(endpointUrl: String, identityKeyHex: String, x25519KeyHex: String): Result<PairResult> {
@@ -177,19 +184,21 @@ open class McpMessageSender constructor(
                 httpClient.newCall(request).execute()
             }
             
-            if (response.isSuccessful) {
-                val body = response.body?.string() ?: ""
-                val pairResponse = jsonParser.decodeFromString(PairResponse.serializer(), body)
-                Result.success(PairResult(
-                    relayUrl = pairResponse.relay_url,
-                    relayToken = pairResponse.relay_token,
-                    ownerId = pairResponse.agent_owner_id,
-                    ownerName = pairResponse.agent_owner_name,
-                    x25519PublicKey = pairResponse.x25519_public_key,
-                    ed25519PublicKey = pairResponse.ed25519_public_key
-                ))
-            } else {
-                Result.failure(Exception("Pairing failed with status: ${response.code}"))
+            response.use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string() ?: ""
+                    val pairResponse = jsonParser.decodeFromString(PairResponse.serializer(), body)
+                    Result.success(PairResult(
+                        relayUrl = pairResponse.relay_url,
+                        relayToken = pairResponse.relay_token,
+                        ownerId = pairResponse.agent_owner_id,
+                        ownerName = pairResponse.agent_owner_name,
+                        x25519PublicKey = pairResponse.x25519_public_key,
+                        ed25519PublicKey = pairResponse.ed25519_public_key
+                    ))
+                } else {
+                    Result.failure(Exception("Pairing failed with status: ${resp.code}"))
+                }
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -204,32 +213,40 @@ open class McpMessageSender constructor(
         arguments: JsonObject,
         relayUrl: String? = null,
         relayToken: String? = null
-    ): Flow<String> {
+    ): Flow<String> = flow {
         val sessionResult = connectionManager.getOrCreateSession(agentId, endpointUrl, authHeader)
         if (sessionResult.isFailure) {
-            return flow { emit("Error connecting to MCP Agent: ${sessionResult.exceptionOrNull()?.message}") }
+            throw java.io.IOException("Error connecting to MCP Agent: ${sessionResult.exceptionOrNull()?.message}")
         }
 
         val isApproved = authorizationManager.requestAuthorization(toolName, arguments)
         if (!isApproved) {
-            return flow { emit("Error: Tool execution was denied by the user.") }
+            throw SecurityException("Tool execution was denied by the user.")
         }
 
-        return raceEndpoints(endpointUrl, authHeader, relayUrl, relayToken, toolName, arguments, agentId)
+        raceEndpoints(endpointUrl, authHeader, relayUrl, relayToken, toolName, arguments, agentId)
             .map { jsonString ->
                 try {
                     val mcpResponse = jsonParser.decodeFromString<McpResponse>(jsonString)
                     if (mcpResponse.error != null) {
-                        "Error: ${mcpResponse.error.message}"
+                        throw java.io.IOException("MCP Error: ${mcpResponse.error.message}")
                     } else {
                         val contentArray = mcpResponse.result?.get("content") as? kotlinx.serialization.json.JsonArray
                         val text = contentArray?.firstOrNull() as? JsonObject
                         text?.get("text")?.jsonPrimitive?.content ?: "Success, but no text returned."
                     }
                 } catch (e: Exception) {
-                    "Parse Error: ${e.message ?: e.toString()}\nRaw: $jsonString"
+                    if (e is java.io.IOException) throw e
+                    if (jsonString.startsWith("Error:") || jsonString.startsWith("error:")) {
+                        throw java.io.IOException(jsonString)
+                    }
+                    if (!jsonString.trim().startsWith("{")) {
+                        jsonString
+                    } else {
+                        throw java.io.IOException("Parse error: ${e.message} in response: $jsonString")
+                    }
                 }
-            }
+            }.collect { emit(it) }
     }
 
     private fun raceEndpoints(
@@ -250,62 +267,88 @@ open class McpMessageSender constructor(
         }
 
         kotlinx.coroutines.coroutineScope {
-            val deferredResult = kotlinx.coroutines.CompletableDeferred<Flow<String>>()
-            
+            val outputChannel = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.BUFFERED)
+            val won = java.util.concurrent.atomic.AtomicBoolean(false)
+            val localFailed = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+            var relayJob: kotlinx.coroutines.Job? = null
+
             val localJob = launch {
                 try {
                     val transport = connectionManager.getTransportForUrl(localUrl)
-                    val f = transport.callTool(localUrl, localAuth, toolName, arguments, agentId)
-                    
-                    val channel = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
-                    f.collect { channel.send(it) }
-                    channel.close()
-                    
-                    deferredResult.complete(flow {
-                        for (item in channel) emit(item)
-                    })
-                } catch (e: Exception) {
-                    if (!deferredResult.isCompleted) {
-                        try {
-                            val transport = connectionManager.getTransportForUrl(relayUrl)
-                            val f = transport.callTool(relayUrl, relayAuthHeader, toolName, arguments, agentId)
-                            deferredResult.complete(f)
-                        } catch (re: Exception) {
-                            deferredResult.completeExceptionally(e)
+                    val localFlow = transport.callTool(localUrl, localAuth, toolName, arguments, agentId)
+                    var firstEmitted = false
+                    localFlow.collect { token ->
+                        if (!firstEmitted) {
+                            if (won.compareAndSet(false, true)) {
+                                firstEmitted = true
+                                relayJob?.cancel()
+                            } else {
+                                return@collect
+                            }
                         }
+                        outputChannel.send(token)
+                    }
+                    if (won.compareAndSet(false, true)) {
+                        relayJob?.cancel()
+                    }
+                    outputChannel.close()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    localFailed.complete(Unit)
+                    if (won.get() || (relayJob?.isCompleted == true && !won.get())) {
+                        outputChannel.close(e)
                     }
                 }
             }
 
-            val relayJob = launch {
-                delay(800)
-                if (!deferredResult.isCompleted) {
-                    try {
-                        val transport = connectionManager.getTransportForUrl(relayUrl)
-                        val f = transport.callTool(relayUrl, relayAuthHeader, toolName, arguments, agentId)
-                        
-                        val channel = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
-                        f.collect { channel.send(it) }
-                        channel.close()
-                        
-                        deferredResult.complete(flow {
-                            for (item in channel) emit(item)
-                        })
-                    } catch (e: Exception) {
-                        // ignore or handle
+            relayJob = launch {
+                kotlinx.coroutines.withTimeoutOrNull(800) {
+                    localFailed.await()
+                }
+                if (won.get()) return@launch
+
+                try {
+                    val transport = connectionManager.getTransportForUrl(relayUrl)
+                    val relayFlow = transport.callTool(relayUrl, relayAuthHeader, toolName, arguments, agentId)
+                    var firstEmitted = false
+                    relayFlow.collect { token ->
+                        if (!firstEmitted) {
+                            if (won.compareAndSet(false, true)) {
+                                firstEmitted = true
+                                localJob.cancel()
+                            } else {
+                                return@collect
+                            }
+                        }
+                        outputChannel.send(token)
+                    }
+                    if (won.compareAndSet(false, true)) {
+                        localJob.cancel()
+                    }
+                    outputChannel.close()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!won.get()) {
+                        if (localFailed.isCompleted) {
+                            outputChannel.close(java.io.IOException("Both local and relay endpoints failed: ${e.message}", e))
+                        }
+                    } else {
+                        outputChannel.close(e)
                     }
                 }
             }
 
-            val winner = try {
-                deferredResult.await()
-            } catch (e: Exception) {
-                throw e
+            try {
+                for (token in outputChannel) {
+                    emit(token)
+                }
             } finally {
                 localJob.cancel()
                 relayJob.cancel()
             }
-            winner.collect { emit(it) }
         }
     }
 

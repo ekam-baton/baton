@@ -24,24 +24,46 @@ class ConnectionPoolManager constructor() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     suspend fun registerConnection(connection: PoolableConnection) {
-        mutex.withLock {
-            if (activeConnections.size >= MAX_ACTIVE_CONNECTIONS && !activeConnections.containsKey(connection.id)) {
-                evictLruConnection()
-            }
+        val evicted = mutex.withLock {
+            val toEvict = if (activeConnections.size >= MAX_ACTIVE_CONNECTIONS && !activeConnections.containsKey(connection.id)) {
+                findLruConnectionLocked()
+            } else null
+            toEvict?.let { activeConnections.remove(it.id) }
             activeConnections[connection.id] = connection
+            toEvict
         }
+        try {
+            evicted?.disconnect()
+        } catch (_: Exception) {}
     }
 
     suspend fun unregisterConnection(id: String) {
-        mutex.withLock {
-            val conn = activeConnections.remove(id)
+        val conn = mutex.withLock {
+            activeConnections.remove(id)
+        }
+        try {
             conn?.disconnect()
+        } catch (_: Exception) {}
+    }
+    
+    suspend fun disconnectAll() {
+        monitorJob?.cancel()
+        monitorJob = null
+        val toDisconnect = mutex.withLock {
+            val list = activeConnections.values.toList()
+            activeConnections.clear()
+            list
+        }
+        toDisconnect.forEach { conn ->
+            try {
+                conn.disconnect()
+            } catch (_: Exception) {}
         }
     }
     
     fun getActiveConnectionCount(): Int = activeConnections.size
 
-    private suspend fun evictLruConnection() {
+    private fun findLruConnectionLocked(): PoolableConnection? {
         var oldestConn: PoolableConnection? = null
         var oldestTime = Long.MAX_VALUE
 
@@ -51,23 +73,27 @@ class ConnectionPoolManager constructor() {
                 oldestConn = conn
             }
         }
-
-        oldestConn?.let {
-            activeConnections.remove(it.id)
-            it.disconnect()
-        }
+        return oldestConn
     }
     
     suspend fun evictIdleConnections(maxIdleTimeMs: Long) {
-        mutex.withLock {
+        val toDisconnect = mutex.withLock {
             val now = System.currentTimeMillis()
             val toEvict = activeConnections.values.filter { (now - it.lastAccessedAt) > maxIdleTimeMs }
             toEvict.forEach { conn ->
                 activeConnections.remove(conn.id)
+            }
+            toEvict
+        }
+        toDisconnect.forEach { conn ->
+            try {
                 conn.disconnect()
+            } catch (e: Exception) {
             }
         }
     }
+
+    private var monitorJob: kotlinx.coroutines.Job? = null
 
     /**
      * Starts a background monitor that periodically checks connection health.
@@ -75,15 +101,13 @@ class ConnectionPoolManager constructor() {
      * so that the UI layer is forced to request a fresh connection.
      */
     fun startResilienceMonitor(intervalMs: Long = 30000L) {
-        scope.launch {
+        monitorJob?.cancel()
+        monitorJob = scope.launch {
             while (isActive) {
                 kotlinx.coroutines.delay(intervalMs)
                 try {
                     evictIdleConnections(60000 * 5) // 5 minutes idle
-                    // Note: Actual reconnect logic is typically driven by the consumer 
-                    // requesting a new session when the old one is evicted or closed.
-                    // This monitor ensures dead resources are aggressively purged.
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                 }
             }
         }

@@ -63,6 +63,8 @@ class KeyBackupViewModelTest {
             agents.removeAll { it.id == id }
         }
         override suspend fun updateLastUsed(id: String, timestamp: Long) {}
+        override suspend fun updateBlockedStatus(id: String, isBlocked: Boolean) {}
+        override fun isAgentBlocked(id: String): Flow<Boolean?> = flowOf(false)
     }
 
     private class FakeMemoryDao(val memories: MutableList<MemoryEntity> = mutableListOf()) : MemoryDao {
@@ -94,6 +96,9 @@ class KeyBackupViewModelTest {
         override suspend fun clearAllMemories() { memories.clear() }
         override suspend fun deleteMemoriesOlderThan(cutoffTime: Long) {
             memories.removeAll { it.createdAt < cutoffTime }
+        }
+        override suspend fun deleteMemoriesForAgent(agentId: String) {
+            memories.removeAll { it.agentId == agentId }
         }
     }
 
@@ -190,7 +195,8 @@ class KeyBackupViewModelTest {
             connectionSecurityManager = connectionSecurityManager,
             appPreferences = appPreferences,
             memoryRepository = memoryRepository,
-            auditDao = auditDao
+            auditDao = auditDao,
+            defaultDispatcher = testDispatcher
         )
     }
 

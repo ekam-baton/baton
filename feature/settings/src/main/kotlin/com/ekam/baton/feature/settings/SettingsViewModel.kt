@@ -5,8 +5,11 @@ import androidx.lifecycle.viewModelScope
 import com.ekam.baton.core.data.preferences.AppPreferences
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 import com.ekam.baton.core.data.repository.AgentRepository
 import com.ekam.baton.core.data.model.Agent
@@ -24,7 +27,9 @@ class SettingsViewModel(
     private val sessionManager: SessionManager,
     private val subscriptionManager: SubscriptionManager,
     private val auditDao: AuditDao,
-    val billingManager: BillingManager
+    val billingManager: BillingManager? = null,
+    private val ugcManager: com.ekam.baton.core.data.ugc.UgcManager? = null,
+    private val connectionPoolManager: com.ekam.baton.core.network.tunnel.ConnectionPoolManager? = null
 ) : ViewModel() {
 
     val agents: StateFlow<List<Agent>> = agentRepository.getAllAgents()
@@ -203,22 +208,68 @@ class SettingsViewModel(
         sessionManager.clearRegistration()
     }
 
+    fun deleteAccountAndWipeData(onComplete: () -> Unit = {}) = viewModelScope.launch {
+        ugcManager?.deleteAccountAndWipeData() ?: run {
+            wipeDataManager.wipeAllData()
+            sessionManager.clearRegistration()
+        }
+        onComplete()
+    }
+
     fun clearAllMemories() = viewModelScope.launch {
         wipeDataManager.clearAllMemories()
     }
 
     fun exportAuditLogs(context: android.content.Context) = viewModelScope.launch {
-        val logs = auditDao.getAllAuditLogsSync()
+        val appContext = context.applicationContext
         try {
-            val file = java.io.File(context.cacheDir, "baton_audit_ledger.json")
-            val jsonList = logs.map { 
-                """{"id":"${it.id}","entity":"${it.entityName}","action":"${it.action}","timestamp":${it.timestamp},"payload":${it.payloadJson},"prevHash":"${it.previousHash}","hash":"${it.hash}"}""" 
-            }.joinToString(",\n", "[\n", "\n]")
-            
-            file.writeText(jsonList)
-            android.widget.Toast.makeText(context, "Audit Ledger exported to ${file.absolutePath}", android.widget.Toast.LENGTH_LONG).show()
+            val (file, count) = withContext(Dispatchers.IO) {
+                val logs = auditDao.getAllAuditLogsSync()
+                val file = java.io.File(appContext.cacheDir, "baton_audit_ledger.json")
+                val jsonList = logs.map { 
+                    """{"id":"${it.id}","entity":"${it.entityName}","action":"${it.action}","timestamp":${it.timestamp},"payload":${it.payloadJson},"prevHash":"${it.previousHash}","hash":"${it.hash}"}""" 
+                }.joinToString(",\n", "[\n", "\n]")
+                
+                file.writeText(jsonList)
+                Pair(file, logs.size)
+            }
+            android.widget.Toast.makeText(appContext, "Audit Ledger ($count entries) exported to ${file.absolutePath}", android.widget.Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
-            android.widget.Toast.makeText(context, "Export failed: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+            android.widget.Toast.makeText(appContext, "Export failed: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
         }
+    }
+
+    val stealthModeActive: StateFlow<Boolean> = appPreferences.stealthModeEnabled
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = false
+        )
+
+    fun toggleStealthMode() = viewModelScope.launch {
+        val current = appPreferences.stealthModeEnabled.firstOrNull() ?: false
+        val next = !current
+        appPreferences.setStealthModeEnabled(next)
+        if (next) {
+            connectionPoolManager?.disconnectAll()
+        }
+    }
+
+    val duressPin: StateFlow<String?> = appPreferences.duressPin
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = null
+        )
+
+    fun setDuressPin(pin: String?) = viewModelScope.launch {
+        appPreferences.setDuressPin(pin)
+    }
+
+    fun emergencyCryptographicWipe(onComplete: () -> Unit) = viewModelScope.launch {
+        connectionPoolManager?.disconnectAll()
+        wipeDataManager.emergencyCryptographicShred()
+        sessionManager.clearRegistration()
+        onComplete()
     }
 }

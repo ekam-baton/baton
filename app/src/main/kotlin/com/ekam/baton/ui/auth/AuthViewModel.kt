@@ -1,6 +1,5 @@
 package com.ekam.baton.ui.auth
 
-import android.util.Base64
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,8 +14,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 
 private const val TAG = "AuthViewModel"
 
@@ -31,7 +28,9 @@ class AuthViewModel(
     private val sessionManager: SessionManager,
     private val appPreferences: AppPreferences,
     private val httpClient: OkHttpClient,
-    private val securityManager: com.ekam.baton.core.network.security.ConnectionSecurityManager
+    private val securityManager: com.ekam.baton.core.network.security.ConnectionSecurityManager,
+    private val wipeDataManager: com.ekam.baton.core.data.repository.WipeDataManager? = null,
+    private val connectionPoolManager: com.ekam.baton.core.network.tunnel.ConnectionPoolManager? = null
 ) : ViewModel() {
 
     val authState: StateFlow<AuthState> = combine(
@@ -59,21 +58,21 @@ class AuthViewModel(
                 val registerUrl = if (backendUrlStr.endsWith("/")) {
                     "${backendUrlStr}auth/register"
                 } else {
-                    "${backendUrlStr}/auth/register"
+                    "$backendUrlStr/auth/register"
                 }
 
                 val jsonInput = JSONObject().apply {
                     put("email", email)
                     if (phone.isNotBlank()) put("phone_number", phone)
                     put("password", password)
-                    
+
                     val clientKeys = securityManager.generateClientKeys()
                     val privateKeyBytes = securityManager.decryptPrivateKey(
-                        clientKeys.encryptedPrivateKeyBase64, 
+                        clientKeys.encryptedPrivateKeyBase64,
                         clientKeys.privateKeyIvBase64
                     )
                     val backupPayload = CryptoHelper.encryptBackupKey(password, privateKeyBytes)
-                    
+
                     put("backup_payload", backupPayload)
                     put("public_key", clientKeys.publicKeyHex)
                 }.toString()
@@ -84,34 +83,34 @@ class AuthViewModel(
                     .post(body)
                     .build()
 
-                val response = withContext(Dispatchers.IO) {
-                    httpClient.newCall(request).execute()
-                }
+                withContext(Dispatchers.IO) {
+                    httpClient.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val responseBody = response.body?.string() ?: ""
+                            val jsonResponse = JSONObject(responseBody)
+                            val token = jsonResponse.optString("token", "")
+                            val refreshToken = jsonResponse.optString("refresh_token", "")
 
-                if (response.isSuccessful) {
-                    val responseBody = response.body?.string() ?: ""
-                    val jsonResponse = JSONObject(responseBody)
-                    val token = jsonResponse.optString("token", "")
-                    val refreshToken = jsonResponse.optString("refresh_token", "")
-                    
-                    if (token.isNotBlank()) {
-                        appPreferences.setJwtSecret(token)
+                            if (token.isNotBlank()) {
+                                appPreferences.setJwtSecret(token)
+                            }
+                            if (refreshToken.isNotBlank()) {
+                                appPreferences.setRefreshToken(refreshToken)
+                            }
+
+                            val subscriptionStatus = jsonResponse.optString("subscription_status", "free")
+                            viewModelScope.launch {
+                                appPreferences.setPremiumUnlocked(subscriptionStatus == "premium")
+                            }
+
+                            sessionManager.register(email, phone, consentTimestamp, policyVersion, region)
+                            sessionManager.setLoggedIn(true)
+                        } else {
+                            val errorBody = response.body?.string() ?: ""
+                            Log.e(TAG, "Registration failed with status ${response.code}: $errorBody")
+                            _loginError.value = "Registration failed. Server error."
+                        }
                     }
-                    if (refreshToken.isNotBlank()) {
-                        appPreferences.setRefreshToken(refreshToken)
-                    }
-                    
-                    val subscriptionStatus = jsonResponse.optString("subscription_status", "free")
-                    viewModelScope.launch {
-                        appPreferences.setPremiumUnlocked(subscriptionStatus == "premium")
-                    }
-                    
-                    sessionManager.register(email, phone, consentTimestamp, policyVersion, region)
-                    sessionManager.setLoggedIn(true)
-                } else {
-                    val errorBody = response.body?.string() ?: ""
-                    Log.e(TAG, "Registration failed with status ${response.code}: $errorBody")
-                    _loginError.value = "Registration failed. Server error."
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Registration exception", e)
@@ -127,7 +126,7 @@ class AuthViewModel(
                 val loginUrl = if (backendUrlStr.endsWith("/")) {
                     "${backendUrlStr}auth/login"
                 } else {
-                    "${backendUrlStr}/auth/login"
+                    "$backendUrlStr/auth/login"
                 }
 
                 val jsonInput = JSONObject().apply {
@@ -141,35 +140,35 @@ class AuthViewModel(
                     .post(body)
                     .build()
 
-                val response = withContext(Dispatchers.IO) {
-                    httpClient.newCall(request).execute()
-                }
+                withContext(Dispatchers.IO) {
+                    httpClient.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val responseBody = response.body?.string() ?: ""
+                            val jsonResponse = JSONObject(responseBody)
+                            val token = jsonResponse.optString("token", "")
+                            val refreshToken = jsonResponse.optString("refresh_token", "")
 
-                if (response.isSuccessful) {
-                    val responseBody = response.body?.string() ?: ""
-                    val jsonResponse = JSONObject(responseBody)
-                    val token = jsonResponse.optString("token", "")
-                    val refreshToken = jsonResponse.optString("refresh_token", "")
-                    
-                    if (token.isNotBlank()) {
-                        appPreferences.setJwtSecret(token)
+                            if (token.isNotBlank()) {
+                                appPreferences.setJwtSecret(token)
+                            }
+                            if (refreshToken.isNotBlank()) {
+                                appPreferences.setRefreshToken(refreshToken)
+                            }
+
+                            val subscriptionStatus = jsonResponse.optString("subscription_status", "free")
+                            viewModelScope.launch {
+                                appPreferences.setPremiumUnlocked(subscriptionStatus == "premium")
+                            }
+
+                            // Note: Region and Consent are not returned by login, so we use defaults or skip
+                            sessionManager.register(email, "", 0L, "", "Global")
+                            sessionManager.setLoggedIn(true)
+                        } else {
+                            val errorBody = response.body?.string() ?: ""
+                            Log.e(TAG, "Login failed with status ${response.code}: $errorBody")
+                            _loginError.value = "Login failed. Check your credentials."
+                        }
                     }
-                    if (refreshToken.isNotBlank()) {
-                        appPreferences.setRefreshToken(refreshToken)
-                    }
-                    
-                    val subscriptionStatus = jsonResponse.optString("subscription_status", "free")
-                    viewModelScope.launch {
-                        appPreferences.setPremiumUnlocked(subscriptionStatus == "premium")
-                    }
-                    
-                    // Note: Region and Consent are not returned by login, so we use defaults or skip
-                    sessionManager.register(email, "", 0L, "", "Global")
-                    sessionManager.setLoggedIn(true)
-                } else {
-                    val errorBody = response.body?.string() ?: ""
-                    Log.e(TAG, "Login failed with status ${response.code}: $errorBody")
-                    _loginError.value = "Login failed. Check your credentials."
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Login exception", e)
@@ -181,6 +180,35 @@ class AuthViewModel(
     fun login() {
         sessionManager.setLoggedIn(true)
     }
+
+    fun verifyPin(
+        pin: String,
+        onSuccess: () -> Unit,
+        onDuress: () -> Unit,
+        onFailed: () -> Unit
+    ) {
+        viewModelScope.launch {
+            val duress = appPreferences.duressPin.firstOrNull()
+            if (!duress.isNullOrBlank() && pin == duress) {
+                connectionPoolManager?.disconnectAll()
+                wipeDataManager?.emergencyCryptographicShred()
+                appPreferences.purgeAllSecurityPreferences()
+                sessionManager.clearRegistration()
+                sessionManager.setLoggedIn(true)
+                onDuress()
+                return@launch
+            }
+
+            val storedPin = appPreferences.appLockPin.firstOrNull()
+            if (storedPin.isNullOrBlank() || pin == storedPin) {
+                sessionManager.setLoggedIn(true)
+                onSuccess()
+            } else {
+                onFailed()
+            }
+        }
+    }
+
     fun clearLoginError() {
         _loginError.value = null
     }

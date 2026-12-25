@@ -60,6 +60,7 @@ fun AirGapScannerScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     var hasCameraPermission by remember { mutableStateOf(false) }
     var scannedPayload by remember { mutableStateOf<String?>(null) }
     var isProcessing by remember { mutableStateOf(false) }
@@ -80,28 +81,6 @@ fun AirGapScannerScreen(
         }
     }
 
-    // Laser Animation
-    val infiniteTransition = rememberInfiniteTransition(label = "laser")
-    val laserY by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1800, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "laser_y"
-    )
-
-    // Pulse animation for Enclave status dot
-    val beaconAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.4f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "beacon_alpha"
-    )
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF080E1A))) {
         if (hasCameraPermission) {
@@ -228,20 +207,6 @@ fun AirGapScannerScreen(
             drawLine(cornerColor, Offset(boxRect.right, boxRect.bottom - 20f), Offset(boxRect.right, boxRect.bottom - 20f - cornerLen), strokeWidth = cornerStroke)
             drawLine(cornerColor, Offset(boxRect.right - 20f, boxRect.bottom), Offset(boxRect.right - 20f - cornerLen, boxRect.bottom), strokeWidth = cornerStroke)
 
-            // Sweeping Animated Cyan Laser Line
-            val laserYPos = boxRect.top + (boxRect.height * laserY)
-            drawLine(
-                brush = Brush.horizontalGradient(
-                    listOf(
-                        Color(0xFF00D2FF).copy(alpha = 0.1f),
-                        Color(0xFF00D2FF).copy(alpha = 0.9f),
-                        Color(0xFF00D2FF).copy(alpha = 0.1f)
-                    )
-                ),
-                start = Offset(boxRect.left + 16f, laserYPos),
-                end = Offset(boxRect.right - 16f, laserYPos),
-                strokeWidth = 6f
-            )
         }
 
         // Foreground UI Elements
@@ -284,11 +249,11 @@ fun AirGapScannerScreen(
                             modifier = Modifier
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF10B981).copy(alpha = beaconAlpha))
+                                .background(Color(0xFF10B981))
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "AIR-GAP ENCLAVE • RF SILENT",
+                            text = "OFFLINE OPTICAL LINK • SECURE",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
@@ -300,6 +265,7 @@ fun AirGapScannerScreen(
 
                     IconButton(
                         onClick = {
+                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                             val nextTorch = !isTorchOn
                             camera?.cameraControl?.enableTorch(nextTorch)
                             isTorchOn = nextTorch
@@ -437,18 +403,29 @@ fun AirGapScannerScreen(
         // Processing State Overlay
         if (scannedPayload != null) {
             LaunchedEffect(scannedPayload) {
+                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                 try {
                     val bytes = Base64.decode(scannedPayload, Base64.NO_WRAP)
-                    val inflater = Inflater()
-                    inflater.setInput(bytes)
-                    val os = ByteArrayOutputStream()
-                    val buffer = ByteArray(1024)
-                    while (!inflater.finished()) {
-                        val count = inflater.inflate(buffer)
-                        os.write(buffer, 0, count)
+                    val rawSdp = try {
+                        val inflater = Inflater()
+                        try {
+                            inflater.setInput(bytes)
+                            val os = ByteArrayOutputStream()
+                            val buffer = ByteArray(1024)
+                            while (!inflater.finished()) {
+                                val count = inflater.inflate(buffer)
+                                if (count == 0 && inflater.needsInput()) break
+                                os.write(buffer, 0, count)
+                            }
+                            os.close()
+                            String(os.toByteArray(), Charsets.UTF_8)
+                        } finally {
+                            inflater.end()
+                        }
+                    } catch (_: Exception) {
+                        // Fallback: If payload was not compressed, decode bytes directly
+                        String(bytes, Charsets.UTF_8)
                     }
-                    os.close()
-                    val rawSdp = String(os.toByteArray(), Charsets.UTF_8)
                     
                     if (viewModel.sdpOffer.value != null && viewModel.sdpAnswer.value == null) {
                         viewModel.completeHandshake(rawSdp)

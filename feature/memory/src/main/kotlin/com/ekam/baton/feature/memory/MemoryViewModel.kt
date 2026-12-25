@@ -10,6 +10,8 @@ import com.ekam.baton.core.data.repository.MemoryRepository
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import java.util.UUID
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 
 class MemoryViewModel(
     private val memoryRepository: MemoryRepository,
@@ -80,7 +82,9 @@ class MemoryViewModel(
 
     fun addMemory(layer: String, agentId: String?, title: String, content: String, tags: List<String>) {
         viewModelScope.launch {
-            val tagsJson = if (tags.isEmpty()) "[]" else "[\"" + tags.joinToString("\",\"") + "\"]"
+            val tagsJson = buildJsonArray {
+                tags.forEach { add(JsonPrimitive(it)) }
+            }.toString()
             val memory = Memory(
                 id = UUID.randomUUID().toString(),
                 layer = layer.lowercase(),

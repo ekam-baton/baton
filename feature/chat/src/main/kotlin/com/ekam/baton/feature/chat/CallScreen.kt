@@ -51,10 +51,10 @@ fun CallScreen(
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
 
     val context = LocalContext.current
-    var webRtcManager by remember { mutableStateOf<WebRtcManager?>(null) }
+    val webRtcManager = remember { WebRtcManager(context) }
     val audioManager = remember { context.getSystemService(android.content.Context.AUDIO_SERVICE) as? AudioManager }
 
-    val liveAmplitude by (webRtcManager?.audioAmplitude?.collectAsStateWithLifecycle() ?: remember { mutableFloatStateOf(0.4f) })
+    val liveAmplitude by webRtcManager.audioAmplitude.collectAsStateWithLifecycle(0.4f)
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -63,18 +63,76 @@ fun CallScreen(
         }
     }
 
-    DisposableEffect(Unit) {
-        val manager = WebRtcManager(context)
+    DisposableEffect(webRtcManager) {
+        var focusRequest: Any? = null
+        val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+            when (focusChange) {
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    webRtcManager.setMicrophoneMute(true)
+                }
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    webRtcManager.setMicrophoneMute(isMuted)
+                }
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    try { webRtcManager.endCall() } catch (_: Exception) {}
+                    onEndCall()
+                }
+            }
+        }
+
         try {
-            manager.initialize()
-            manager.startVoiceCall(agentName)
-            webRtcManager = manager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setOnAudioFocusChangeListener(focusChangeListener)
+                    .build()
+                audioManager?.requestAudioFocus(req)
+                focusRequest = req
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager?.requestAudioFocus(
+                    focusChangeListener,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN
+                )
+            }
+        } catch (_: Exception) {}
+
+        try {
+            webRtcManager.initialize()
+            webRtcManager.startVoiceCall(agentName)
         } catch (e: Exception) {
             // Ignored for UI preview
         }
         onDispose {
             try {
-                manager.endCall()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    (focusRequest as? android.media.AudioFocusRequest)?.let {
+                        audioManager?.abandonAudioFocusRequest(it)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager?.abandonAudioFocus(focusChangeListener)
+                }
+            } catch (_: Exception) {}
+            try {
+                webRtcManager.endCall()
+            } catch (e: Exception) {
+                // Ignore
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager?.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    audioManager?.isSpeakerphoneOn = false
+                }
             } catch (e: Exception) {
                 // Ignore
             }
@@ -82,7 +140,7 @@ fun CallScreen(
     }
 
     LaunchedEffect(isMuted) {
-        webRtcManager?.setMicrophoneMute(isMuted)
+        webRtcManager.setMicrophoneMute(isMuted)
     }
 
     LaunchedEffect(isSpeaker) {
@@ -113,19 +171,8 @@ fun CallScreen(
         String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds)
     }
 
-    // Dynamic squircle avatar pulse scaled by live audio amplitude
-    val infiniteTransition = rememberInfiniteTransition(label = "pulse")
-    val pulsePhase by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.12f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulsePhase"
-    )
-
-    val effectivePulseScale = if (isMuted) 1f else pulsePhase + (liveAmplitude * 0.12f)
+    // Avatar halo scaled directly by live audio amplitude
+    val effectivePulseScale = if (isMuted) 1f else 1f + (liveAmplitude * 0.15f)
     val effectivePulseAlpha = if (isMuted) 0.15f else (0.25f + liveAmplitude * 0.35f).coerceIn(0.1f, 0.7f)
 
     Box(
@@ -423,16 +470,6 @@ fun AudioWaveformVisualizer(
     modifier: Modifier = Modifier
 ) {
     val barCount = 28
-    val infiniteTransition = rememberInfiniteTransition(label = "waveform")
-    val phase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 6.28f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phase"
-    )
 
     Row(
         modifier = modifier
@@ -448,9 +485,8 @@ fun AudioWaveformVisualizer(
             val barHeightFraction = if (isMuted) {
                 0.08f
             } else {
-                val harmonic = kotlin.math.sin(phase + i * 0.4f).toFloat()
                 val envelope = kotlin.math.sin(normalizedIdx * 3.14f).toFloat()
-                val dynamic = 0.12f + (amplitude * envelope * (0.45f + 0.35f * harmonic)).coerceIn(0f, 0.88f)
+                val dynamic = 0.12f + (amplitude * envelope * 0.76f).coerceIn(0f, 0.88f)
                 dynamic
             }
 

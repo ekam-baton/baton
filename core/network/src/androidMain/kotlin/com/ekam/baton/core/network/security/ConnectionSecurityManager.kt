@@ -16,6 +16,7 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
+import org.json.JSONObject
 
 /**
  * Handles X25519 key generation, Android Keystore wrapper encryption,
@@ -72,24 +73,23 @@ open class ConnectionSecurityManager constructor(
                 }
             }
         } catch (e: Exception) {
-            // Fallback for JVM unit tests
-            val keyBytes = ByteArray(32)
-            SecureRandom().nextBytes(keyBytes)
-            softwareMasterKey = SecretKeySpec(keyBytes, "AES")
+            // Fallback for JVM unit tests where AndroidKeyStore is unavailable
+            if (softwareMasterKey == null) {
+                val keyBytes = ByteArray(32)
+                SecureRandom().nextBytes(keyBytes)
+                softwareMasterKey = SecretKeySpec(keyBytes, "AES")
+            }
         }
     }
 
     private fun getMasterKey(): SecretKey {
         return try {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            ks.getKey(keyStoreAlias, null) as SecretKey
+            (ks.getKey(keyStoreAlias, null) as? SecretKey)
+                ?: softwareMasterKey
+                ?: throw SecurityException("Master key not found in AndroidKeyStore for alias: $keyStoreAlias")
         } catch (e: Exception) {
-            if (softwareMasterKey == null) {
-                val keyBytes = ByteArray(32)
-                SecureRandom().nextBytes(keyBytes)
-                softwareMasterKey = SecretKeySpec(keyBytes, "AES")
-            }
-            softwareMasterKey!!
+            softwareMasterKey ?: throw SecurityException("Master key unavailable", e)
         }
     }
 
@@ -99,9 +99,7 @@ open class ConnectionSecurityManager constructor(
     open fun encryptPrivateKey(privateKey: ByteArray): Pair<String, String> {
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            val iv = ByteArray(12)
-            SecureRandom().nextBytes(iv)
-            cipher.init(Cipher.ENCRYPT_MODE, getMasterKey(), GCMParameterSpec(128, iv))
+            cipher.init(Cipher.ENCRYPT_MODE, getMasterKey())
             val ciphertext = cipher.doFinal(privateKey)
             return Base64.getEncoder().encodeToString(ciphertext) to Base64.getEncoder().encodeToString(cipher.iv)
         } catch (e: Exception) {
@@ -129,14 +127,7 @@ open class ConnectionSecurityManager constructor(
      */
     open fun generateClientKeys(): ClientKeyDetails {
         if (!isNativeLoaded) {
-            val privateKey = ByteArray(32).also { secureRandom.nextBytes(it) }
-            val publicKey = ByteArray(32).also { secureRandom.nextBytes(it) }
-            val (encPrivKey, iv) = encryptPrivateKey(privateKey)
-            return ClientKeyDetails(
-                publicKeyHex = toHex(publicKey),
-                encryptedPrivateKeyBase64 = encPrivKey,
-                privateKeyIvBase64 = iv
-            )
+            throw SecurityException("Native cryptographic engine is required for sovereign X25519 key generation")
         }
         try {
             val privateKey = generatePrivateKeyRust()
@@ -157,13 +148,20 @@ open class ConnectionSecurityManager constructor(
      */
     open fun deriveSharedSecret(privateKey: ByteArray, peerPublicKeyHex: String): ByteArray {
         if (!isNativeLoaded) {
-            val md = MessageDigest.getInstance("SHA-256")
-            md.update(privateKey)
-            md.update(fromHex(peerPublicKeyHex))
-            return md.digest()
+            throw SecurityException("Native cryptographic engine is required for Diffie-Hellman shared secret derivation")
+        }
+        val peerPublicKey = try {
+            fromHex(peerPublicKeyHex)
+        } catch (e: Exception) {
+            throw IllegalArgumentException("Malformed peer public key hex: ${e.message}", e)
+        }
+        require(peerPublicKey.size == 32) {
+            "Peer public key must be exactly 32 bytes (64 hex chars), got ${peerPublicKey.size} bytes"
+        }
+        require(privateKey.size == 32) {
+            "Private key must be exactly 32 bytes, got ${privateKey.size} bytes"
         }
         try {
-            val peerPublicKey = fromHex(peerPublicKeyHex)
             return deriveSharedSecretRust(privateKey, peerPublicKey)
         } catch (e: UnsatisfiedLinkError) {
             throw SecurityException("Native crypto library not loaded", e)
@@ -176,8 +174,9 @@ open class ConnectionSecurityManager constructor(
     fun encryptPayload(plaintext: String, sharedKey: ByteArray, nonce: String, timestamp: Long): EncryptedPayload {
         try {
             val json = encryptPayloadRust(plaintext.toByteArray(Charsets.UTF_8), sharedKey, nonce, timestamp)
-            val ct = json.substringAfter("\"ciphertext\":\"").substringBefore("\"")
-            val iv = json.substringAfter("\"iv\":\"").substringBefore("\"")
+            val jsonObject = JSONObject(json)
+            val ct = jsonObject.getString("ciphertext")
+            val iv = jsonObject.getString("iv")
             return EncryptedPayload(
                 ciphertextBase64 = ct,
                 ivBase64 = iv
@@ -220,9 +219,19 @@ open class ConnectionSecurityManager constructor(
     }
 
     open fun fromHex(hex: String): ByteArray {
-        val result = ByteArray(hex.length / 2)
+        val cleanHex = hex.trim().replace(" ", "").replace("\n", "").replace("\r", "").replace("\t", "")
+        if (cleanHex.isEmpty()) return ByteArray(0)
+        require(cleanHex.length % 2 == 0) {
+            "Hex string must have an even length, got length ${cleanHex.length}"
+        }
+        val result = ByteArray(cleanHex.length / 2)
         for (i in result.indices) {
-            result[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            val firstDigit = Character.digit(cleanHex[i * 2], 16)
+            val secondDigit = Character.digit(cleanHex[i * 2 + 1], 16)
+            require(firstDigit >= 0 && secondDigit >= 0) {
+                "Invalid hexadecimal character at index ${i * 2} or ${i * 2 + 1}"
+            }
+            result[i] = ((firstDigit shl 4) or secondDigit).toByte()
         }
         return result
     }

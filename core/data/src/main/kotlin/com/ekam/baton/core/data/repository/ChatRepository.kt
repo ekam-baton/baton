@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import com.ekam.baton.core.data.model.Agent
 import com.ekam.baton.core.data.model.Conversation
@@ -39,7 +41,9 @@ class ChatRepository constructor(
     private val auditDao: AuditDao,
     private val mcpMessageSender: McpMessageSender,
     private val workingMemoryManager: WorkingMemoryManager,
-    private val coroutineScope: kotlinx.coroutines.CoroutineScope
+    private val coroutineScope: kotlinx.coroutines.CoroutineScope,
+    private val appStateTracker: com.ekam.baton.core.data.notification.BatonAppStateTracker? = null,
+    private val notificationDispatcher: com.ekam.baton.core.data.notification.AgentNotificationDispatcher? = null
 ) {
     init {
         coroutineScope.launch {
@@ -89,6 +93,7 @@ class ChatRepository constructor(
     }
 
     suspend fun deleteConversation(id: String) {
+        messageDao.deleteMessagesForConversation(id)
         conversationDao.deleteConversation(id)
     }
 
@@ -158,6 +163,14 @@ class ChatRepository constructor(
         return messageDao.getLastNMessages(conversationId, n)
     }
 
+    suspend fun getFailedMessages(conversationId: String? = null): List<MessageEntity> {
+        return if (conversationId != null) {
+            messageDao.getFailedMessagesForConversation(conversationId)
+        } else {
+            messageDao.getFailedMessages()
+        }
+    }
+
     suspend fun sendMessageWithResponse(
         conversationId: String,
         content: String,
@@ -188,17 +201,17 @@ class ChatRepository constructor(
 
         // 3. Update conversation metadata
         val conv = conversationDao.getConversationById(conversationId)
-        if (conv != null) {
-            // FIX: Only append "..." if the content was actually longer than the limit.
-            val titleSnippet = content.take(30).let { if (content.length > 30) "$it..." else it }
-            conversationDao.upsertConversation(
-                conv.copy(
-                    updatedAt = System.currentTimeMillis(),
-                    messageCount = conv.messageCount + 1,
-                    title = if (conv.messageCount == 0) titleSnippet else conv.title
-                )
+            ?: throw IllegalArgumentException("Conversation not found: $conversationId")
+
+        // FIX: Only append "..." if the content was actually longer than the limit.
+        val titleSnippet = content.take(30).let { if (content.length > 30) "$it..." else it }
+        conversationDao.upsertConversation(
+            conv.copy(
+                updatedAt = System.currentTimeMillis(),
+                messageCount = conv.messageCount + 1,
+                title = if (conv.messageCount == 0) titleSnippet else conv.title
             )
-        }
+        )
 
         // 4. Create placeholder for assistant response
         val tempMessageId = UUID.randomUUID().toString()
@@ -211,8 +224,7 @@ class ChatRepository constructor(
         )
         insertMessage(assistantMsg)
 
-        // conv is guaranteed non-null here: we already threw above if null.
-        val agentId = conv!!.agentId
+        val agentId = conv.agentId
         val agent = agentDao.getAgentById(agentId) ?: throw IllegalStateException("Agent not found")
 
         // 5. Build Context
@@ -225,9 +237,9 @@ class ChatRepository constructor(
             .map { com.ekam.baton.core.network.dto.McpMessageDto(role = it.role, content = it.content) }
 
         // 7. Call Network and return Flow
-        // FIX: onEach MUST come before onCompletion in the chain. Kotlin Flow
-        // operators run in declaration order, so placing onCompletion first would
-        // mark isStreaming = false *before* the final chunk is written to the DB.
+        var accumulatedContent = ""
+        var lastDbUpdateTime = 0L
+
         return mcpMessageSender.sendUserMessage(
             agentId = agentId,
             endpointUrl = agent.mcpEndpointUrl,
@@ -242,7 +254,7 @@ class ChatRepository constructor(
             if (finalMsg != null) {
                 updateMessage(
                     finalMsg.copy(
-                        content = finalMsg.content + "\n\nError: ${e.message}",
+                        content = (accumulatedContent.ifEmpty { finalMsg.content }) + "\n\nError: ${e.message}",
                         isStreaming = false,
                         isFailed = true,
                         timestamp = System.currentTimeMillis()
@@ -251,33 +263,55 @@ class ChatRepository constructor(
             }
             throw e
         }.onEach { chunk ->
-            // Accumulate chunks into the placeholder message row
-            val currentMsg = messageDao.getMessageById(tempMessageId)
-            if (currentMsg != null) {
-                updateMessage(
-                    currentMsg.copy(
-                        content = currentMsg.content + chunk,
-                        timestamp = System.currentTimeMillis()
+            // Performance: Accumulate chunks in memory. Throttle intermediate DB writes
+            // to at most once per 1,200ms, eliminating 50+ disk writes/sec per token.
+            accumulatedContent += chunk
+            val now = System.currentTimeMillis()
+            if (now - lastDbUpdateTime > 1200L) {
+                lastDbUpdateTime = now
+                val currentMsg = messageDao.getMessageById(tempMessageId)
+                if (currentMsg != null) {
+                    messageDao.updateMessage(
+                        currentMsg.copy(
+                            content = accumulatedContent,
+                            timestamp = now
+                        )
                     )
-                )
+                }
             }
         }.onCompletion {
-            // Runs after every onEach has completed (or after catch re-throws)
-            val finalMsg = messageDao.getMessageById(tempMessageId)
-            if (finalMsg != null && finalMsg.isStreaming) {
-                // Only update if not already marked as error (catch sets isStreaming=false)
-                updateMessage(finalMsg.copy(isStreaming = false))
-            }
+            withContext(NonCancellable) {
+                // Runs after stream finishes: write complete accumulated message with full audit hash
+                val finalMsg = messageDao.getMessageById(tempMessageId)
+                val completedContent = accumulatedContent.ifEmpty { finalMsg?.content ?: "" }
+                if (finalMsg != null && finalMsg.isStreaming) {
+                    updateMessage(finalMsg.copy(content = completedContent, isStreaming = false))
+                }
 
-            // Increment response message count in conversation metadata
-            val finalConv = conversationDao.getConversationById(conversationId)
-            if (finalConv != null) {
-                conversationDao.upsertConversation(
-                    finalConv.copy(
-                        updatedAt = System.currentTimeMillis(),
-                        messageCount = finalConv.messageCount + 1
+                // Increment response message count in conversation metadata
+                val finalConv = conversationDao.getConversationById(conversationId)
+                if (finalConv != null) {
+                    conversationDao.upsertConversation(
+                        finalConv.copy(
+                            updatedAt = System.currentTimeMillis(),
+                            messageCount = finalConv.messageCount + 1
+                        )
                     )
-                )
+                }
+
+                // Telegram & WhatsApp-grade background notification
+                if (finalMsg != null && !finalMsg.isFailed && completedContent.isNotBlank()) {
+                    val shouldNotify = appStateTracker?.shouldNotify(conversationId) ?: false
+                    if (shouldNotify) {
+                        notificationDispatcher?.postAgentMessageNotification(
+                            agentId = agent.id,
+                            agentName = agent.name,
+                            conversationId = conversationId,
+                            content = completedContent,
+                            timestamp = finalMsg.timestamp
+                        )
+                    }
+                }
             }
         }
     }
@@ -309,9 +343,16 @@ class ChatRepository constructor(
             .sortedBy { it.timestamp }
             .map { com.ekam.baton.core.network.dto.McpMessageDto(role = it.role, content = it.content) }
 
-        val attachments = userMsg.attachments?.let {
-            jsonParser.decodeFromString<List<AttachmentDto>>(it)
+        val attachments = userMsg.attachments?.takeIf { it.isNotBlank() }?.let { raw ->
+            try {
+                jsonParser.decodeFromString<List<AttachmentDto>>(raw)
+            } catch (e: Exception) {
+                emptyList()
+            }
         } ?: emptyList()
+
+        var accumulatedContent = ""
+        var lastDbUpdateTime = 0L
 
         return mcpMessageSender.sendUserMessage(
             agentId = agent.id,
@@ -325,22 +366,48 @@ class ChatRepository constructor(
         ).catch { e ->
             val finalMsg = messageDao.getMessageById(tempMessageId)
             if (finalMsg != null) {
-                updateMessage(finalMsg.copy(content = finalMsg.content + "\n\nError: ${e.message}", isStreaming = false, isFailed = true, timestamp = System.currentTimeMillis()))
+                updateMessage(finalMsg.copy(content = (accumulatedContent.ifEmpty { finalMsg.content }) + "\n\nError: ${e.message}", isStreaming = false, isFailed = true, timestamp = System.currentTimeMillis()))
             }
             throw e
         }.onEach { chunk ->
-            val currentMsg = messageDao.getMessageById(tempMessageId)
-            if (currentMsg != null) {
-                updateMessage(currentMsg.copy(content = currentMsg.content + chunk, timestamp = System.currentTimeMillis()))
+            accumulatedContent += chunk
+            val now = System.currentTimeMillis()
+            // Throttle database writes to every 1200ms to eliminate UI stutters and room write lock contention
+            if (now - lastDbUpdateTime > 1200L) {
+                lastDbUpdateTime = now
+                val currentMsg = messageDao.getMessageById(tempMessageId)
+                if (currentMsg != null) {
+                    messageDao.updateMessage(
+                        currentMsg.copy(
+                            content = accumulatedContent,
+                            timestamp = now
+                        )
+                    )
+                }
             }
         }.onCompletion {
-            val finalMsg = messageDao.getMessageById(tempMessageId)
-            if (finalMsg != null && finalMsg.isStreaming) {
-                updateMessage(finalMsg.copy(isStreaming = false))
-            }
-            val finalConv = conversationDao.getConversationById(conversationId)
-            if (finalConv != null) {
-                conversationDao.upsertConversation(finalConv.copy(updatedAt = System.currentTimeMillis(), messageCount = finalConv.messageCount + 1))
+            withContext(NonCancellable) {
+                val finalMsg = messageDao.getMessageById(tempMessageId)
+                val completedContent = accumulatedContent.ifEmpty { finalMsg?.content ?: "" }
+                if (finalMsg != null && finalMsg.isStreaming) {
+                    updateMessage(finalMsg.copy(content = completedContent, isStreaming = false))
+                }
+                val finalConv = conversationDao.getConversationById(conversationId)
+                if (finalConv != null) {
+                    conversationDao.upsertConversation(finalConv.copy(updatedAt = System.currentTimeMillis(), messageCount = finalConv.messageCount + 1))
+                }
+                if (finalMsg != null && !finalMsg.isFailed && completedContent.isNotBlank()) {
+                    val shouldNotify = appStateTracker?.shouldNotify(conversationId) ?: false
+                    if (shouldNotify) {
+                        notificationDispatcher?.postAgentMessageNotification(
+                            agentId = agent.id,
+                            agentName = agent.name,
+                            conversationId = conversationId,
+                            content = completedContent,
+                            timestamp = finalMsg.timestamp
+                        )
+                    }
+                }
             }
         }
     }
@@ -349,15 +416,16 @@ class ChatRepository constructor(
         messageDao.deleteMessage(id)
     }
 
-    suspend fun getAvailableTools(agentId: String): List<com.ekam.baton.core.network.mcp.McpTool> {
+    suspend fun getAvailableTools(agentId: String, authHeader: String? = null): List<com.ekam.baton.core.network.mcp.McpTool> {
         val agent = agentDao.getAgentById(agentId) ?: return emptyList()
-        return mcpMessageSender.getAvailableTools(agentId, agent.mcpEndpointUrl, null)
+        return mcpMessageSender.getAvailableTools(agentId, agent.mcpEndpointUrl, authHeader)
     }
 
     suspend fun executeToolManual(
         conversationId: String,
         toolName: String,
-        arguments: kotlinx.serialization.json.JsonObject
+        arguments: kotlinx.serialization.json.JsonObject,
+        authHeader: String? = null
     ): kotlinx.coroutines.flow.Flow<String> {
         val conv = conversationDao.getConversationById(conversationId) ?: throw IllegalStateException("Conversation not found")
         val agent = agentDao.getAgentById(conv.agentId) ?: throw IllegalStateException("Agent not found")
@@ -376,7 +444,7 @@ class ChatRepository constructor(
         return mcpMessageSender.executeTool(
             agentId = agent.id,
             endpointUrl = agent.mcpEndpointUrl,
-            authHeader = null,
+            authHeader = authHeader,
             toolName = toolName,
             arguments = arguments,
             relayUrl = agent.relayUrl,

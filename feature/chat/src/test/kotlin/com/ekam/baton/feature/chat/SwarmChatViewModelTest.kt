@@ -105,6 +105,8 @@ class SwarmChatViewModelTest {
         override suspend fun upsertAgent(agent: AgentEntity) {}
         override suspend fun deleteAgent(id: String) {}
         override suspend fun updateLastUsed(id: String, timestamp: Long) {}
+        override suspend fun updateBlockedStatus(id: String, isBlocked: Boolean) {}
+        override fun isAgentBlocked(id: String): Flow<Boolean?> = flowOf(false)
     }
 
     private class FakeTestMessageDao : MessageDao {
@@ -122,7 +124,12 @@ class SwarmChatViewModelTest {
         override suspend fun getLastNMessages(conversationId: String, n: Int): List<MessageEntity> =
             messages.filter { it.conversationId == conversationId }.takeLast(n)
         override suspend fun deleteMessage(id: String) { messages.removeAll { it.id == id } }
+        override suspend fun deleteMessagesForConversation(conversationId: String) {
+            messages.removeAll { it.conversationId == conversationId }
+        }
         override suspend fun clearStreamingStates() {}
+        override suspend fun getFailedMessages(): List<MessageEntity> = messages.filter { it.isFailed }.sortedBy { it.timestamp }
+        override suspend fun getFailedMessagesForConversation(conversationId: String): List<MessageEntity> = messages.filter { it.conversationId == conversationId && it.isFailed }.sortedBy { it.timestamp }
     }
 
     private lateinit var swarmDao: FakeSwarmDao
@@ -210,5 +217,26 @@ class SwarmChatViewModelTest {
         assertNotNull(swarm)
         assertFalse(swarm!!.isActive)
         assertNotNull(swarm.disbandedAt)
+    }
+
+    @Test
+    fun `test sendMessage when memberAgents is empty sets uiError`() = runTest(testDispatcher) {
+        val emptyAgentDao = FakeTestAgentDao(emptyList())
+        val emptyViewModel = SwarmChatViewModel(
+            swarmDao = swarmDao,
+            tokenLedgerDao = tokenLedgerDao,
+            agentDao = emptyAgentDao,
+            messageDao = messageDao,
+            savedStateHandle = SavedStateHandle(mapOf("swarmId" to fakeSwarm.id))
+        )
+        testScheduler.advanceUntilIdle()
+
+        assertTrue(emptyViewModel.memberAgents.value.isEmpty())
+
+        emptyViewModel.sendMessage("Hello empty swarm")
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("No active agents available in this swarm topology.", emptyViewModel.uiError.value)
+        assertFalse(emptyViewModel.isDispatching.value)
     }
 }

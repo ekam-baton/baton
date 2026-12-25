@@ -13,7 +13,8 @@ import kotlin.math.min
 open class A2ASession(
     override val id: String = "",
     private val peerConnectionFactory: PeerConnectionFactory? = null,
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default)
+    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
+    private val customIceServers: List<PeerConnection.IceServer>? = null
 ) : PoolableConnection {
 
     private var peerConnection: PeerConnection? = null
@@ -53,14 +54,13 @@ open class A2ASession(
     }
 
     private fun createPeerConnection() {
-        val iceServers = listOf(
-            PeerConnection.IceServer.builder("turn:router.baton.com:3478")
-                .setUsername("baton")
-                .setPassword("baton_turn_secret")
-                .createIceServer()
+        val iceServers = customIceServers ?: listOf(
+            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
         )
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
-            iceTransportsType = PeerConnection.IceTransportsType.RELAY
+            iceTransportsType = PeerConnection.IceTransportsType.ALL
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
         
         peerConnection = peerConnectionFactory?.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
@@ -132,8 +132,13 @@ open class A2ASession(
                     incomingChunks.size >= MAX_PENDING_MESSAGES) return
 
                 val payloadLength = data.size - 48
-                val payload = ByteArray(payloadLength)
-                bb.get(payload)
+                val payload = if (payloadLength > 0) {
+                    val p = ByteArray(payloadLength)
+                    bb.get(p)
+                    p
+                } else {
+                    ByteArray(0)
+                }
 
                 val chunks = incomingChunks.getOrPut(messageId) { arrayOfNulls(totalChunks) }
                 chunks[chunkIndex] = payload
@@ -152,8 +157,10 @@ open class A2ASession(
                     val completePayload = ByteArray(totalSize)
                     var offset = 0
                     chunks.forEach {
-                        System.arraycopy(it!!, 0, completePayload, offset, it.size)
-                        offset += it.size
+                        if (it!!.isNotEmpty()) {
+                            System.arraycopy(it, 0, completePayload, offset, it.size)
+                            offset += it.size
+                        }
                     }
 
                     incomingChunks.remove(messageId)
@@ -170,17 +177,22 @@ open class A2ASession(
         if (dataChannel?.state() != DataChannel.State.OPEN) return
 
         val messageId = UUID.randomUUID().toString()
-        val totalChunks = ceil(payload.size.toDouble() / MAX_PAYLOAD_SIZE).toInt()
+        val totalChunks = maxOf(1, ceil(payload.size.toDouble() / MAX_PAYLOAD_SIZE).toInt())
         val typeInt = if (isBinary) 1 else 0
 
         for (i in 0 until totalChunks) {
+            var waitCount = 0
             while ((dataChannel?.bufferedAmount() ?: 0L) > MAX_BUFFER) {
+                if (dataChannel?.state() != DataChannel.State.OPEN || waitCount++ > 100) {
+                    return // DataChannel closed or buffer saturated for > 5 seconds
+                }
                 delay(50)
             }
+            if (dataChannel?.state() != DataChannel.State.OPEN) return
 
             val offset = i * MAX_PAYLOAD_SIZE
-            val length = min(MAX_PAYLOAD_SIZE, payload.size - offset)
-            val chunkPayload = payload.copyOfRange(offset, offset + length)
+            val length = if (payload.isEmpty()) 0 else min(MAX_PAYLOAD_SIZE, payload.size - offset)
+            val chunkPayload = if (length > 0) payload.copyOfRange(offset, offset + length) else ByteArray(0)
 
             val headerBuffer = ByteBuffer.allocate(48)
             val idBytes = messageId.toByteArray(Charsets.UTF_8).copyOf(36)
@@ -191,7 +203,9 @@ open class A2ASession(
             
             val combined = ByteArray(48 + length)
             System.arraycopy(headerBuffer.array(), 0, combined, 0, 48)
-            System.arraycopy(chunkPayload, 0, combined, 48, length)
+            if (length > 0) {
+                System.arraycopy(chunkPayload, 0, combined, 48, length)
+            }
 
             val buffer = DataChannel.Buffer(ByteBuffer.wrap(combined), true)
             dataChannel?.send(buffer)
@@ -200,7 +214,7 @@ open class A2ASession(
 
     open suspend fun createOffer(): String? = suspendCancellableCoroutine { cont ->
         if (peerConnection == null) {
-            cont.resume("ERROR: PeerConnection is null. Did initialization fail?")
+            if (cont.isActive) cont.resume("ERROR: PeerConnection is null. Did initialization fail?")
             return@suspendCancellableCoroutine
         }
 
@@ -217,22 +231,22 @@ open class A2ASession(
                             withTimeoutOrNull(5000) {
                                 _iceGatheringComplete.first { it }
                             }
-                            cont.resume(peerConnection?.localDescription?.description)
+                            if (cont.isActive) cont.resume(peerConnection?.localDescription?.description)
                         }
                     }
-                    override fun onCreateFailure(p0: String?) { cont.resume("ERROR: Failed to set local description: $p0") }
-                    override fun onSetFailure(p0: String?) { cont.resume("ERROR: Failed to set local description: $p0") }
+                    override fun onCreateFailure(p0: String?) { if (cont.isActive) cont.resume("ERROR: Failed to set local description: $p0") }
+                    override fun onSetFailure(p0: String?) { if (cont.isActive) cont.resume("ERROR: Failed to set local description: $p0") }
                 }, sdp)
             }
             override fun onSetSuccess() {}
-            override fun onCreateFailure(p0: String?) { cont.resume("ERROR: Failed to create offer: $p0") }
+            override fun onCreateFailure(p0: String?) { if (cont.isActive) cont.resume("ERROR: Failed to create offer: $p0") }
             override fun onSetFailure(p0: String?) {}
         }, mediaConstraints)
     }
 
     open suspend fun handleOfferAndCreateAnswer(offerSdp: String): String? = suspendCancellableCoroutine { cont ->
         if (peerConnection == null) {
-            cont.resume("ERROR: PeerConnection is null.")
+            if (cont.isActive) cont.resume("ERROR: PeerConnection is null.")
             return@suspendCancellableCoroutine
         }
 
@@ -252,34 +266,34 @@ open class A2ASession(
                                     withTimeoutOrNull(5000) {
                                         _iceGatheringComplete.first { it }
                                     }
-                                    cont.resume(peerConnection?.localDescription?.description)
+                                    if (cont.isActive) cont.resume(peerConnection?.localDescription?.description)
                                 }
                             }
-                            override fun onCreateFailure(p0: String?) { cont.resume("ERROR: Failed to set local desc for answer: $p0") }
-                            override fun onSetFailure(p0: String?) { cont.resume("ERROR: Failed to set local desc for answer: $p0") }
+                            override fun onCreateFailure(p0: String?) { if (cont.isActive) cont.resume("ERROR: Failed to set local desc for answer: $p0") }
+                            override fun onSetFailure(p0: String?) { if (cont.isActive) cont.resume("ERROR: Failed to set local desc for answer: $p0") }
                         }, sdp)
                     }
                     override fun onSetSuccess() {}
-                    override fun onCreateFailure(p0: String?) { cont.resume("ERROR: Failed to create answer: $p0") }
+                    override fun onCreateFailure(p0: String?) { if (cont.isActive) cont.resume("ERROR: Failed to create answer: $p0") }
                     override fun onSetFailure(p0: String?) {}
                 }, mediaConstraints)
             }
-            override fun onCreateFailure(p0: String?) { cont.resume("ERROR: Failed to set remote desc: $p0") }
-            override fun onSetFailure(p0: String?) { cont.resume("ERROR: Failed to set remote desc: $p0") }
+            override fun onCreateFailure(p0: String?) { if (cont.isActive) cont.resume("ERROR: Failed to set remote desc: $p0") }
+            override fun onSetFailure(p0: String?) { if (cont.isActive) cont.resume("ERROR: Failed to set remote desc: $p0") }
         }, sessionDescription)
     }
 
     open suspend fun handleAnswer(answerSdp: String) = suspendCancellableCoroutine<Boolean> { cont ->
         if (peerConnection == null) {
-            cont.resume(false)
+            if (cont.isActive) cont.resume(false)
             return@suspendCancellableCoroutine
         }
         val sessionDescription = SessionDescription(SessionDescription.Type.ANSWER, answerSdp)
         peerConnection?.setRemoteDescription(object : SdpObserver {
             override fun onCreateSuccess(p0: SessionDescription?) {}
-            override fun onSetSuccess() { cont.resume(true) }
-            override fun onCreateFailure(p0: String?) { cont.resume(false) }
-            override fun onSetFailure(p0: String?) { cont.resume(false) }
+            override fun onSetSuccess() { if (cont.isActive) cont.resume(true) }
+            override fun onCreateFailure(p0: String?) { if (cont.isActive) cont.resume(false) }
+            override fun onSetFailure(p0: String?) { if (cont.isActive) cont.resume(false) }
         }, sessionDescription)
     }
 

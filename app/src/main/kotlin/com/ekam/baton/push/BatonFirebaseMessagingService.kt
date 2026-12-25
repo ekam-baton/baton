@@ -6,9 +6,8 @@ import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.first
 import org.koin.android.ext.android.getKoin
 import org.koin.android.ext.android.inject
 
@@ -54,8 +53,8 @@ class BatonFirebaseMessagingService : FirebaseMessagingService() {
         serviceScope.launch {
             try {
                 // Send a local broadcast that the connection manager listens for.
-                val intent = android.content.Intent("com.ekam.baton.ACTION_FCM_WAKEUP").apply { 
-                setPackage(packageName)
+                val intent = android.content.Intent("com.ekam.baton.ACTION_FCM_WAKEUP").apply {
+                    setPackage(packageName)
                 }
                 applicationContext.sendBroadcast(intent)
             } catch (e: Exception) {
@@ -74,11 +73,16 @@ class BatonFirebaseMessagingService : FirebaseMessagingService() {
             try {
                 val appPrefs: com.ekam.baton.core.data.preferences.AppPreferences = getKoin().get()
                 val routerBaseUrl = appPrefs.backendUrl.first()
-                val clientId = appPrefs.clientId.first()
+                val clientId = appPrefs.clientId.first().ifBlank {
+                    com.ekam.baton.core.network.security.IdentityKeyManager.getPublicKeyHex()
+                }
+                val jwtSecret = appPrefs.jwtSecret.first()
+                val authHeader = if (jwtSecret.isNotBlank()) "Bearer $jwtSecret" else null
                 fcmTokenManager.onTokenRefresh(
                     newToken = token,
                     routerBaseUrl = routerBaseUrl,
-                    clientId = clientId
+                    clientId = clientId,
+                    authHeader = authHeader
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to read preferences for FCM token refresh", e)

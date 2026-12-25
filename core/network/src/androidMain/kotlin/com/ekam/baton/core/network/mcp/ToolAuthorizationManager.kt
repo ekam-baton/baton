@@ -15,7 +15,7 @@ data class ToolAuthorizationRequest(
 )
 
 class ToolAuthorizationManager constructor() {
-    private val _authorizationRequests = MutableSharedFlow<ToolAuthorizationRequest>(extraBufferCapacity = 10)
+    private val _authorizationRequests = MutableSharedFlow<ToolAuthorizationRequest>(replay = 0, extraBufferCapacity = 16)
     val authorizationRequests: SharedFlow<ToolAuthorizationRequest> = _authorizationRequests.asSharedFlow()
 
     private val destructiveKeywords = listOf(
@@ -28,6 +28,17 @@ class ToolAuthorizationManager constructor() {
     }
 
     suspend fun requestAuthorization(toolName: String, arguments: JsonObject): Boolean {
+        // Enforce sovereign sandbox policy (blocked directives, payload caps)
+        val defaultPolicyJson = """{"allowed_tools":["*"],"max_payload_bytes":65536,"allowed_hosts":[],"blocked_keywords":["rm -rf","su -","/system/bin","/data/data","chmod 777",":(){ :|:& };:","mkfs"]}"""
+        val validationResult = com.ekam.baton.core.network.security.NativeCoreEngine.validateToolCall(
+            toolName = toolName,
+            argumentsJson = arguments.toString(),
+            policyJson = defaultPolicyJson
+        )
+        if (validationResult.isFailure) {
+            return false
+        }
+
         if (!isDestructive(toolName)) {
             return true
         }
